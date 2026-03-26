@@ -1,7 +1,7 @@
 /*
- * Kurs Srebra - ESP32 + ILI9341
- * API: gold-api.com (cena w USD) + NBP (kurs USD/PLN)
- * Wyswietla cene srebra w USD i PLN za uncje
+ * Kurs Srebra - ESP32 + ILI9341 (pionowy)
+ * API: gold-api.com + NBP + tavex.pl (scraping)
+ * 3 ekrany przelaczane co 10s
  */
 
 #include <WiFi.h>
@@ -21,12 +21,18 @@ const char* NBP_URL    = "https://api.nbp.pl/api/exchangerates/rates/a/usd/?form
 const char* TAVEX_URL  = "https://tavex.pl/srebro/srebrny-wiedenski-filharmonik-1-oz/";
 
 const unsigned long UPDATE_INTERVAL = 300000; // 5 minut
+const unsigned long SCREEN_INTERVAL = 10000;  // 10 sekund
 const unsigned long CLOCK_INTERVAL  = 1000;
 unsigned long lastUpdate = 0;
+unsigned long lastScreenChange = 0;
 unsigned long lastClockUpdate = 0;
 int lastDisplayedMinute = -1;
 
 TFT_eSPI tft = TFT_eSPI();
+
+// --- Ekrany ---
+int currentScreen = 0;
+const int NUM_SCREENS = 3;
 
 // --- Dane ---
 struct MetalPrice {
@@ -38,7 +44,8 @@ struct MetalPrice {
 MetalPrice silver = {0, 0, false};
 float silverPLN = 0;
 float usdPln = 0;
-float tavexPrice = 0;
+float tavexSellPrice = 0;  // cena sprzedazy (kupujesz)
+float tavexBuyPrice = 0;   // cena skupu (sprzedajesz)
 char lastUpdateTime[20] = "---";
 
 // --- Kolory ---
@@ -47,11 +54,13 @@ char lastUpdateTime[20] = "---";
 #define HEADER_COLOR  0x001F
 #define LABEL_COLOR   0xAD55
 #define LINE_COLOR    0x4208
-#define SILVER_COLOR  0xC618  // srebrny
-#define PLN_COLOR     0xFEA0  // zloty (kolor dla PLN)
-#define TAVEX_COLOR   0xFD20  // pomaranczowy (tavex)
-#define UP_COLOR      0x07E0  // zielony
-#define DOWN_COLOR    0xF800  // czerwony
+#define SILVER_COLOR  0xC618
+#define PLN_COLOR     0xFEA0
+#define TAVEX_COLOR   0xFD20
+#define UP_COLOR      0x07E0
+#define DOWN_COLOR    0xF800
+#define DOT_ACTIVE    0xFD20
+#define DOT_INACTIVE  0x4208
 
 // ===================== SETUP =====================
 void setup() {
@@ -71,6 +80,7 @@ void setup() {
 
   fetchPrices();
   drawScreen();
+  lastScreenChange = millis();
 }
 
 // ===================== LOOP =====================
@@ -80,6 +90,13 @@ void loop() {
   if (now - lastClockUpdate >= CLOCK_INTERVAL) {
     lastClockUpdate = now;
     updateClock();
+  }
+
+  if (now - lastScreenChange >= SCREEN_INTERVAL) {
+    lastScreenChange = now;
+    currentScreen = (currentScreen + 1) % NUM_SCREENS;
+    lastDisplayedMinute = -1;
+    drawScreen();
   }
 
   if (now - lastUpdate >= UPDATE_INTERVAL || lastUpdate == 0) {
@@ -99,9 +116,34 @@ void loop() {
   delay(100);
 }
 
-// ============ RYSUJ EKRAN ============
+// ============ RYSUJ AKTUALNY EKRAN ============
 void drawScreen() {
   tft.fillScreen(BG_COLOR);
+
+  switch (currentScreen) {
+    case 0: displaySpot();    break;
+    case 1: displayTavex();   break;
+    case 2: displaySummary(); break;
+  }
+
+  drawPageDots();
+}
+
+// ============ KROPKI STRON ============
+void drawPageDots() {
+  int dotY = 310;
+  int startX = 120 - (NUM_SCREENS * 10);
+
+  for (int i = 0; i < NUM_SCREENS; i++) {
+    uint16_t color = (i == currentScreen) ? DOT_ACTIVE : DOT_INACTIVE;
+    tft.fillCircle(startX + i * 20, dotY, 4, color);
+  }
+}
+
+// =========================================================
+//  EKRAN 1: KURS SPOT
+// =========================================================
+void displaySpot() {
   drawHeader("KURS SREBRA");
 
   // --- SREBRO USD ---
@@ -118,12 +160,10 @@ void drawScreen() {
   tft.print("$");
   tft.print(usdStr);
 
-  // zmiana procentowa
   if (silver.prevPrice > 0 && silver.price != silver.prevPrice) {
     float diff = silver.price - silver.prevPrice;
     float pct = (diff / silver.prevPrice) * 100.0;
-    uint16_t changeColor = (diff > 0) ? UP_COLOR : DOWN_COLOR;
-    tft.setTextColor(changeColor);
+    tft.setTextColor((diff > 0) ? UP_COLOR : DOWN_COLOR);
     tft.setTextSize(2);
     tft.setCursor(10, 108);
     char changeStr[10];
@@ -147,14 +187,13 @@ void drawScreen() {
   char plnStr[12];
   dtostrf(silverPLN, 6, 2, plnStr);
   tft.print(plnStr);
-
   tft.setTextSize(2);
   tft.setCursor(160, 168);
   tft.print("zl");
 
   tft.drawLine(5, 200, 235, 200, LINE_COLOR);
 
-  // --- FILHARMONIK TAVEX ---
+  // --- FILHARMONIK cena sprzedazy ---
   tft.setTextColor(LABEL_COLOR);
   tft.setTextSize(2);
   tft.setCursor(10, 208);
@@ -163,9 +202,9 @@ void drawScreen() {
   tft.setTextColor(TAVEX_COLOR);
   tft.setTextSize(4);
   tft.setCursor(10, 234);
-  if (tavexPrice > 0) {
+  if (tavexSellPrice > 0) {
     char tavStr[12];
-    dtostrf(tavexPrice, 6, 2, tavStr);
+    dtostrf(tavexSellPrice, 6, 2, tavStr);
     tft.print(tavStr);
     tft.setTextSize(2);
     tft.setCursor(160, 238);
@@ -180,23 +219,219 @@ void drawScreen() {
   tft.setCursor(170, 212);
   tft.print("tavex.pl");
 
-  tft.drawLine(5, 268, 235, 268, LINE_COLOR);
+  tft.drawLine(5, 270, 235, 270, LINE_COLOR);
 
-  // --- Info ---
   tft.setTextColor(LABEL_COLOR);
   tft.setTextSize(1);
-  tft.setCursor(10, 278);
-  tft.print("USD/PLN: ");
-  char rateStr[8];
-  dtostrf(usdPln, 5, 4, rateStr);
-  tft.print(rateStr);
+  tft.setCursor(10, 280);
+  tft.print("Akt: ");
+  tft.print(lastUpdateTime);
+}
 
+// =========================================================
+//  EKRAN 2: FILHARMONIK - SKUP / SPRZEDAZ / SPREAD
+// =========================================================
+void displayTavex() {
+  drawHeader("FILHARMONIK");
+
+  tft.setTextColor(LABEL_COLOR);
+  tft.setTextSize(1);
+  tft.setCursor(10, 42);
+  tft.print("Wiedenski Filharmonik 1oz - tavex.pl");
+
+  // --- SPRZEDAZ (kupujesz) ---
+  tft.setTextColor(LABEL_COLOR);
+  tft.setTextSize(2);
+  tft.setCursor(10, 60);
+  tft.print("SPRZEDAZ");
+  tft.setTextSize(1);
+  tft.setCursor(115, 64);
+  tft.print("(kupujesz)");
+
+  tft.setTextColor(DOWN_COLOR);
+  tft.setTextSize(4);
+  tft.setCursor(10, 84);
+  if (tavexSellPrice > 0) {
+    char sellStr[12];
+    dtostrf(tavexSellPrice, 6, 2, sellStr);
+    tft.print(sellStr);
+    tft.setTextSize(2);
+    tft.setCursor(160, 88);
+    tft.print("zl");
+  } else {
+    tft.setTextSize(2);
+    tft.print("---");
+  }
+
+  tft.drawLine(5, 120, 235, 120, LINE_COLOR);
+
+  // --- SKUP (sprzedajesz) ---
+  tft.setTextColor(LABEL_COLOR);
+  tft.setTextSize(2);
+  tft.setCursor(10, 128);
+  tft.print("SKUP");
+  tft.setTextSize(1);
+  tft.setCursor(65, 132);
+  tft.print("(sprzedajesz)");
+
+  tft.setTextColor(UP_COLOR);
+  tft.setTextSize(4);
+  tft.setCursor(10, 152);
+  if (tavexBuyPrice > 0) {
+    char buyStr[12];
+    dtostrf(tavexBuyPrice, 6, 2, buyStr);
+    tft.print(buyStr);
+    tft.setTextSize(2);
+    tft.setCursor(160, 156);
+    tft.print("zl");
+  } else {
+    tft.setTextSize(2);
+    tft.print("---");
+  }
+
+  tft.drawLine(5, 188, 235, 188, LINE_COLOR);
+
+  // --- SPREAD ---
+  tft.setTextColor(LABEL_COLOR);
+  tft.setTextSize(2);
+  tft.setCursor(10, 196);
+  tft.print("SPREAD");
+
+  if (tavexSellPrice > 0 && tavexBuyPrice > 0) {
+    float spread = tavexSellPrice - tavexBuyPrice;
+    float spreadPct = (spread / tavexSellPrice) * 100.0;
+
+    tft.setTextColor(TEXT_COLOR);
+    tft.setTextSize(3);
+    tft.setCursor(10, 220);
+    char spreadStr[12];
+    dtostrf(spread, 5, 2, spreadStr);
+    tft.print(spreadStr);
+    tft.setTextSize(2);
+    tft.print(" zl");
+
+    tft.setTextColor(TAVEX_COLOR);
+    tft.setTextSize(2);
+    tft.setCursor(10, 248);
+    char pctStr[10];
+    dtostrf(spreadPct, 4, 1, pctStr);
+    tft.print(pctStr);
+    tft.print("% marzy");
+  }
+
+  tft.drawLine(5, 270, 235, 270, LINE_COLOR);
+
+  // --- PREMIA NAD SPOT ---
+  if (tavexSellPrice > 0 && silverPLN > 0) {
+    float premium = ((tavexSellPrice / silverPLN) - 1.0) * 100.0;
+    tft.setTextColor(LABEL_COLOR);
+    tft.setTextSize(1);
+    tft.setCursor(10, 278);
+    tft.print("Premia nad spot: ");
+    char premStr[10];
+    dtostrf(premium, 4, 1, premStr);
+    tft.setTextColor(TAVEX_COLOR);
+    tft.print(premStr);
+    tft.print("%");
+  }
+
+  tft.setTextColor(LABEL_COLOR);
+  tft.setTextSize(1);
   tft.setCursor(10, 293);
   tft.print("Akt: ");
   tft.print(lastUpdateTime);
+}
 
-  tft.setCursor(10, 308);
-  tft.print("Cena za uncje (31.1g)");
+// =========================================================
+//  EKRAN 3: PODSUMOWANIE
+// =========================================================
+void displaySummary() {
+  drawHeader("PODSUMOWANIE");
+
+  int y = 50;
+  int spacing = 36;
+
+  // Spot USD
+  drawInfoRow(10, y, "Spot USD", LABEL_COLOR);
+  y += 18;
+  tft.setTextColor(SILVER_COLOR);
+  tft.setTextSize(3);
+  tft.setCursor(10, y);
+  char usdStr[12];
+  dtostrf(silver.price, 6, 2, usdStr);
+  tft.print("$");
+  tft.print(usdStr);
+  y += 32;
+
+  tft.drawLine(5, y, 235, y, LINE_COLOR);
+  y += 8;
+
+  // Spot PLN
+  drawInfoRow(10, y, "Spot PLN", LABEL_COLOR);
+  y += 18;
+  tft.setTextColor(PLN_COLOR);
+  tft.setTextSize(3);
+  tft.setCursor(10, y);
+  char plnStr[12];
+  dtostrf(silverPLN, 6, 2, plnStr);
+  tft.print(plnStr);
+  tft.print(" zl");
+  y += 32;
+
+  tft.drawLine(5, y, 235, y, LINE_COLOR);
+  y += 8;
+
+  // Kurs USD/PLN
+  drawInfoRow(10, y, "Kurs USD/PLN (NBP)", LABEL_COLOR);
+  y += 18;
+  tft.setTextColor(TEXT_COLOR);
+  tft.setTextSize(3);
+  tft.setCursor(10, y);
+  char rateStr[10];
+  dtostrf(usdPln, 6, 4, rateStr);
+  tft.print(rateStr);
+  y += 32;
+
+  tft.drawLine(5, y, 235, y, LINE_COLOR);
+  y += 8;
+
+  // Filharmonik
+  drawInfoRow(10, y, "Filharmonik (tavex)", LABEL_COLOR);
+  y += 18;
+  tft.setTextColor(TAVEX_COLOR);
+  tft.setTextSize(2);
+  tft.setCursor(10, y);
+  if (tavexSellPrice > 0) {
+    tft.print("Kup: ");
+    char sellStr[10];
+    dtostrf(tavexSellPrice, 5, 2, sellStr);
+    tft.print(sellStr);
+    tft.print(" zl");
+  }
+  y += 20;
+  tft.setCursor(10, y);
+  tft.setTextColor(UP_COLOR);
+  if (tavexBuyPrice > 0) {
+    tft.print("Sprzedaj: ");
+    char buyStr[10];
+    dtostrf(tavexBuyPrice, 5, 2, buyStr);
+    tft.print(buyStr);
+    tft.print(" zl");
+  }
+
+  // Akt
+  tft.setTextColor(LABEL_COLOR);
+  tft.setTextSize(1);
+  tft.setCursor(10, 293);
+  tft.print("Akt: ");
+  tft.print(lastUpdateTime);
+}
+
+void drawInfoRow(int x, int y, const char* label, uint16_t color) {
+  tft.setTextColor(color);
+  tft.setTextSize(2);
+  tft.setCursor(x, y);
+  tft.print(label);
 }
 
 // ============ NAGLOWEK Z GODZINA ============
@@ -256,10 +491,7 @@ bool fetchPrices() {
     silverPLN = silver.price * usdPln;
   }
 
-  float newTavex = fetchTavexPrice();
-  if (newTavex > 0) {
-    tavexPrice = newTavex;
-  }
+  fetchTavexPrices();
 
   if (ok) {
     struct tm timeinfo;
@@ -267,16 +499,16 @@ bool fetchPrices() {
       sprintf(lastUpdateTime, "%02d:%02d:%02d",
         timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
     }
-    Serial.printf("Srebro: $%.2f  PLN: %.2f  Tavex: %.2f  USD/PLN: %.4f\n",
-      silver.price, silverPLN, tavexPrice, usdPln);
+    Serial.printf("Spot: $%.2f  PLN: %.2f  Tavex sell: %.2f  buy: %.2f  USD/PLN: %.4f\n",
+      silver.price, silverPLN, tavexSellPrice, tavexBuyPrice, usdPln);
   }
 
   return ok;
 }
 
-// ============ CENA Z TAVEX (scraping) ============
-float fetchTavexPrice() {
-  if (WiFi.status() != WL_CONNECTED) return -1;
+// ============ CENY Z TAVEX (scraping - sprzedaz + skup) ============
+void fetchTavexPrices() {
+  if (WiFi.status() != WL_CONNECTED) return;
 
   HTTPClient http;
   http.begin(TAVEX_URL);
@@ -286,24 +518,21 @@ float fetchTavexPrice() {
   if (httpCode != 200) {
     Serial.printf("Tavex HTTP error: %d\n", httpCode);
     http.end();
-    return -1;
+    return;
   }
 
-  // szukamy "price": po ktorym jest liczba
-  // uzywa stalego bufora zamiast String zeby nie fragmentowac pamieci
   WiFiClient* stream = http.getStreamPtr();
   const char* needle = "\"price\":";
   const int needleLen = 8;
   int matchPos = 0;
-  float price = -1;
+  int priceCount = 0;
 
-  while (stream->available()) {
+  while (stream->available() && priceCount < 2) {
     char c = stream->read();
 
     if (c == needle[matchPos]) {
       matchPos++;
       if (matchPos == needleLen) {
-        // znaleziono "price": - czytamy wartosc
         char numBuf[16];
         int numLen = 0;
         while (stream->available() && numLen < 15) {
@@ -313,7 +542,7 @@ float fetchTavexPrice() {
           } else if (numLen > 0) {
             break;
           } else {
-            break; // nie liczba
+            break;
           }
         }
         numBuf[numLen] = '\0';
@@ -321,9 +550,14 @@ float fetchTavexPrice() {
         if (numLen > 0) {
           float val = atof(numBuf);
           if (val > 100 && val < 2000) {
-            price = val;
-            Serial.printf("Tavex Filharmonik: %.2f PLN\n", price);
-            break;
+            if (priceCount == 0) {
+              tavexSellPrice = val;
+              Serial.printf("Tavex sprzedaz: %.2f PLN\n", val);
+            } else {
+              tavexBuyPrice = val;
+              Serial.printf("Tavex skup: %.2f PLN\n", val);
+            }
+            priceCount++;
           }
         }
         matchPos = 0;
@@ -334,7 +568,6 @@ float fetchTavexPrice() {
   }
 
   http.end();
-  return price;
 }
 
 float fetchUsdPln() {
@@ -355,11 +588,7 @@ float fetchUsdPln() {
 
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, payload);
-  if (error) {
-    Serial.print("NBP JSON error: ");
-    Serial.println(error.c_str());
-    return -1;
-  }
+  if (error) return -1;
 
   return doc["rates"][0]["mid"].as<float>();
 }
@@ -372,7 +601,6 @@ float fetchSinglePrice(const char* url) {
   int httpCode = http.GET();
 
   if (httpCode != 200) {
-    Serial.printf("HTTP error %d: %s\n", httpCode, url);
     http.end();
     return -1;
   }
@@ -382,11 +610,7 @@ float fetchSinglePrice(const char* url) {
 
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, payload);
-  if (error) {
-    Serial.print("JSON error: ");
-    Serial.println(error.c_str());
-    return -1;
-  }
+  if (error) return -1;
 
   return doc["price"].as<float>();
 }
@@ -396,7 +620,7 @@ void connectWiFi() {
   tft.fillScreen(BG_COLOR);
   tft.setTextColor(TEXT_COLOR, BG_COLOR);
   tft.setTextSize(2);
-  tft.setCursor(20, 100);
+  tft.setCursor(20, 140);
   tft.print("Laczenie z WiFi");
 
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
@@ -406,9 +630,9 @@ void connectWiFi() {
     delay(500);
     tft.print(".");
     dots++;
-    if (dots > 20) {
+    if (dots > 12) {
       tft.fillScreen(BG_COLOR);
-      tft.setCursor(20, 100);
+      tft.setCursor(20, 140);
       tft.print("Laczenie z WiFi");
       dots = 0;
     }
@@ -433,7 +657,7 @@ void showStartScreen() {
 
   tft.setTextColor(LABEL_COLOR);
   tft.setCursor(15, 180);
-  tft.print("Aktualizacja co 5 minut");
+  tft.print("3 ekrany co 10 sekund");
 
   delay(2000);
 }
